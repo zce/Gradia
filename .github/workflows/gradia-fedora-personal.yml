@@ -1,0 +1,151 @@
+name: Personal Fedora RPM
+
+# Builds the personal Fedora 45 RPM of fedora/personal-linux in a disposable Fedora 45
+# container using packaging/fedora/build.sh, and uploads it as a workflow artifact.
+# Push-triggered only: it publishes nothing and uses no secrets.
+#
+# Bump GRADIA_VERSION below for a new build. The version must be the meson.build version
+# plus a -zce.N suffix; RPM converts the hyphen to a tilde (1.14.0-zce.1 -> 1.14.0~zce.1).
+
+on:
+  push:
+    branches: [fedora/personal-linux]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: personal-fedora-rpm
+  cancel-in-progress: false
+
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GRADIA_VERSION: 1.14.0-zce.4
+      FEDORA_IMAGE: registry.fedoraproject.org/fedora:45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the version
+        run: |
+          [[ "$GRADIA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-zce\.[0-9]+$ ]] || {
+            echo "::error::Version must look like 1.14.0-zce.1."
+            exit 1
+          }
+          base=$(sed -nE "s/^[[:space:]]*version: '([^']+)',?[[:space:]]*$/\1/p" meson.build | head -n 1)
+          [[ -n "$base" && "$GRADIA_VERSION" == "$base"-zce.* ]] || {
+            echo "::error::Version must derive from the meson.build version ${base:-unknown}."
+            exit 1
+          }
+
+      - name: Prepare the output directory
+        run: mkdir -p "$GITHUB_WORKSPACE/out"
+
+      - id: build
+        name: Build the RPM in Fedora 45
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/src"
+          rm -rf "$src"
+          mkdir -p "$src"
+          cp -a "$GITHUB_WORKSPACE/." "$src/"
+          docker run --rm --init \
+            -v "$src":/src \
+            -v "$GITHUB_WORKSPACE/out":/out \
+            -w /src \
+            -e GRADIA_VERSION \
+            -e GRADIA_FEDORA_OUT=/out \
+            "$FEDORA_IMAGE" \
+            bash -euc 'bash packaging/fedora/build.sh'
+
+      - id: verify
+        name: Verify the RPM
+        run: |
+          set -euo pipefail
+          info="$GITHUB_WORKSPACE/out/build-info.env"
+          [ -f "$info" ]
+          set -a
+          . "$info"
+          set +a
+          docker run --rm --init \
+            -v "$GITHUB_WORKSPACE/out":/out:ro \
+            -e RPM="$rpm" \
+            "$FEDORA_IMAGE" bash -euc '
+              dnf -qy --disablerepo=fedora-cisco-openh264 --setopt=install_weak_deps=False --setopt=timeout=30 --setopt=retries=2 \
+                install rpm desktop-file-utils glib2 >/dev/null
+              rpm_file="/out/$RPM"
+              name=$(rpm -qp --qf "%{NAME}" "$rpm_file")
+              [[ "$name" == gradia ]]
+              rpm -qp --qf "%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n" "$rpm_file"
+              files=$(rpm -qpl "$rpm_file")
+              for f in \
+                /usr/bin/gradia \
+                /usr/bin/gradia-daemon \
+                /usr/share/applications/be.alexandervanhee.gradia.desktop \
+                /usr/share/dbus-1/services/be.alexandervanhee.gradia.service \
+                /usr/share/dbus-1/services/be.alexandervanhee.gradia.Daemon.service \
+                /usr/share/glib-2.0/schemas/be.alexandervanhee.gradia.gschema.xml \
+                /usr/share/icons/hicolor/scalable/apps/be.alexandervanhee.gradia.svg \
+                /usr/share/icons/hicolor/symbolic/apps/be.alexandervanhee.gradia-symbolic.svg \
+                /usr/share/metainfo/be.alexandervanhee.gradia.metainfo.xml \
+                /usr/share/fonts/Caveat-VariableFont_wght.ttf \
+                /usr/share/doc/gradia/COPYING; do
+                grep -Fx "$f" <<< "$files"
+              done
+              grep -Eq "^/usr/share/locale/[^/]+/LC_MESSAGES/gradia\.mo$" <<< "$files"
+              dnf -qy --disablerepo=fedora-cisco-openh264 --setopt=install_weak_deps=False --setopt=timeout=30 --setopt=retries=2 \
+                install "$rpm_file" >/dev/null
+              desktop-file-validate /usr/share/applications/be.alexandervanhee.gradia.desktop
+              schema_dir=$(mktemp -d)
+              cp /usr/share/glib-2.0/schemas/be.alexandervanhee.gradia.gschema.xml "$schema_dir/"
+              glib-compile-schemas --strict --dry-run "$schema_dir"
+              if ldd /usr/bin/gradia | grep "not found"; then exit 1; fi
+              if ldd /usr/bin/gradia-daemon | grep "not found"; then exit 1; fi
+            '
+          {
+            echo "rpm_version=$rpm_version"
+            echo "base_version=$base_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum ./*.rpm > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload the RPM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gradia-${{ env.GRADIA_VERSION }}-1.x86_64
+          path: ${{ github.workspace }}/out
+          retention-days: "14"
+          if-no-files-found: error
+
+      - name: Remove the build tree
+        if: always()
+        run: sudo rm -rf "$RUNNER_TEMP/src"
+
+      - name: Summarize
+        run: |
+          {
+            echo "### Personal Fedora RPM"
+            echo
+            echo "- Version: $GRADIA_VERSION (RPM ${{ steps.verify.outputs.rpm_version }})"
+            echo "- Upstream base: ${{ steps.verify.outputs.base_version }}"
+            echo "- Commit: $(git rev-parse --short=9 HEAD)"
+            echo
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for f in out/*.rpm; do
+              echo "| $(basename "$f") | $(du -h "$f" | cut -f1) | $(sha256sum "$f" | cut -d' ' -f1) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
